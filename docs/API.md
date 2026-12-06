@@ -93,6 +93,9 @@ ad3c184e55ee6f137bc7bdab54c6c0f3fc3f171b97681c2911a37744c016618c
 
 ## 3. POST `/ingest/match`
 
+> 比赛过程中的生命周期事件（`match.started` / `participant.*` / `match.finished` / `match.abnormal`）
+> 走另一个端点 `POST /ingest/events`，签名与成功判定完全相同，见第 9 节。
+
 ### 3.1 请求体（schemaVersion = 1）
 
 ```json
@@ -309,3 +312,116 @@ a8e64bf91b17b5d3578564dbe9a184807383f3e1aab676a4dfce01d5b18fd0de
 - `schemaVersion` 当前为 `1`。
 - 服务端接受「未知字段忽略、缺失可空字段按 null」的向前兼容策略；插件升级前请与网站侧确认契约版本。
 - 若契约升级到 `2`，插件需同步调整 `PayloadBuilder.SCHEMA_VERSION` 并回归本文示例与单元测试。
+
+## 9. POST `/ingest/events`（比赛生命周期事件，v1.1.0 起）
+
+比赛**过程**事件上报端点。与 `/ingest/match`（最终结果）互补：结果端点一场一次，事件端点一场多次。
+
+### 9.1 认证
+
+完全复用第 1、2 节：同样的四个头、同样的签名串，唯一区别是 canonical 串里的 `PATH` 为 `/api/ingest/events`。
+
+```
+X-XBed-Server: s1
+X-XBed-Timestamp: 1730000000
+X-XBed-Nonce: 0123456789abcdef0123456789abcdef
+X-XBed-Signature: <hex>
+```
+
+签名串：`POST\n/api/ingest/events\n1730000000\n0123…cdef\n<SHA256_HEX(body)>\n`
+
+### 9.2 请求体（批量，单批最多 20 条）
+
+```json
+{
+  "schemaVersion": 1,
+  "events": [
+    {
+      "eventId": "9b1f0c62-8f5d-4b7e-9c2a-0d1e2f3a4b5c",
+      "type": "match.started",
+      "matchId": "3f2c8a1e-6c2a-4a1e-9f3e-1a2b3c4d5e6f",
+      "occurredAt": "2026-12-06T10:00:00.000Z",
+      "arena": "sky",
+      "arenaDisplay": "天空竞技场",
+      "mode": "1v1",
+      "participants": [
+        { "gameId": "Morzane123", "team": "红队", "uuid": "0e1c…" }
+      ],
+      "abnormal": false,
+      "abnormalReason": null,
+      "data": {}
+    },
+    {
+      "eventId": "2d7a4b10-3c9e-4a51-8b6f-7c8d9e0f1a2b",
+      "type": "participant.left",
+      "matchId": "3f2c8a1e-6c2a-4a1e-9f3e-1a2b3c4d5e6f",
+      "occurredAt": "2026-12-06T10:04:12.345Z",
+      "arena": "sky",
+      "arenaDisplay": "天空竞技场",
+      "mode": "1v1",
+      "participant": { "gameId": "Morzane123", "team": "红队" },
+      "abnormal": false,
+      "abnormalReason": null,
+      "data": { "reason": "quit" }
+    }
+  ]
+}
+```
+
+字段说明：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `eventId` | string(uuid) | 是 | **幂等键**。插件生成后落盘固定，重试永不更换 |
+| `type` | string | 是 | `match.started` / `participant.joined` / `participant.left` / `match.finished` / `match.abnormal` |
+| `matchId` | string(uuid) | 是 | 与 `/ingest/match` 的 `matchId` **完全相同** |
+| `occurredAt` | string(ISO8601 UTC, 毫秒) | 是 | 事件发生时刻（服务器 UTC 时间） |
+| `arena` / `arenaDisplay` / `mode` | string | 否 | 同结果上报口径 |
+| `participants` | array | 仅 `match.started` | `{gameId, team, uuid}`，开赛瞬间快照 |
+| `participant` | object | 仅 `participant.*` | `{gameId, team}` |
+| `abnormal` | bool | 否 | 异常结束标记，`match.finished` / `match.abnormal` 为 `true` |
+| `abnormalReason` | string/null | 否 | 取值同 3.3 |
+| `data` | object | 否 | 类型相关的补充字段 |
+
+`data` 内已知字段：
+
+| type | data |
+|---|---|
+| `match.started` | `{}` |
+| `participant.joined` | `{}` |
+| `participant.left` | `{"reason":"quit"}` |
+| `match.finished` | `{"endReason":"team_eliminated","winnerTeam":"红队","endedAt":"…","isDraw":false}` |
+| `match.abnormal` | `{"endReason":"arena_restart"}` |
+
+### 9.3 响应
+
+成功（整批已收）：
+
+```json
+{ "ok": true, "accepted": 2, "duplicates": ["9b1f0c62-…"] }
+```
+
+- `duplicates` 列出本次请求中**服务端此前已收到**的 `eventId`。它们在语义上同样算「已送达」，
+  插件收到 `200 + ok:true` 后统一删除这批事件的本地文件。
+- 失败：`{ "ok": false, "error": "invalid_payload", "detail": "..." }`。
+
+### 9.4 插件侧成功判定与失败语义
+
+| 情况 | 判定条件 | 插件行为 |
+|---|---|---|
+| 成功 | HTTP 2xx + `Content-Type` 含 `json` + body 匹配 `"ok"\s*:\s*true` | 删除这批事件的本地文件 |
+| 永久失败 | HTTP `400`/`404`/`409`/`413`/`415`/`422` | 移到 `queue/events/failed/`，不再重试，记 SEVERE 日志 |
+| 可重试 | 其它状态码（含 `401`/`403`/`408`/`429`）与网络异常 | 指数退避 `5s→10s→30s→2min→5min`（上限 5min） |
+
+> `401`/`403` 不按永久失败处理：它们通常是密钥不匹配或时钟偏移导致的临时错误，
+> 管理员修好后 `/xbedsync retry` 即可补发，不必重新采集。
+
+> 三个成功条件缺一不可，目的是防止 nginx 的 SPA 回退把请求吞进一个 `200` 的 HTML 页面，
+> 导致事件被静默丢弃。
+
+### 9.5 幂等保证
+
+1. `eventId` 在生成时即写入磁盘（`queue/events/<eventId>.json`），重启后按文件名恢复，不会重新生成。
+2. 同一事件的所有重试复用同一份 JSON 字节，签名与 `eventId` 均不变。
+3. 服务端按 `eventId` 去重，重复投递不会产生重复事件。
+

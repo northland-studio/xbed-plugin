@@ -1,5 +1,5 @@
 name: XBedSync
-version: 1.0.1
+version: 1.1.0
 main: cn.xuanjian.xbedsync.XBedSync
 # 目标运行环境为 PaperSpigot 1.8.8，该版本不识别 api-version 字段，故不填写。
 author: XuanJian
@@ -10,7 +10,7 @@ depend:
 commands:
   xbedsync:
     description: XBedSync 状态与重发命令
-    usage: /xbedsync <status|retry|ping>
+    usage: /xbedsync <status|retry|ping|events>
     permission: xbedsync.admin
     permission-message: 你没有权限使用该命令。
 permissions:

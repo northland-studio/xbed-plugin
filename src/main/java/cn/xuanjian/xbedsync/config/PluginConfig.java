@@ -33,6 +33,9 @@ public final class PluginConfig {
     private final int httpTimeoutSeconds;
     private final int scanIntervalSeconds;
     private final int snapshotIntervalSeconds;
+    private final boolean lifecycleEnabled;
+    private final int lifecycleFlushIntervalSeconds;
+    private final int lifecycleBatchSize;
     private final boolean debug;
 
     private PluginConfig(Builder builder) {
@@ -50,6 +53,9 @@ public final class PluginConfig {
         this.httpTimeoutSeconds = builder.httpTimeoutSeconds;
         this.scanIntervalSeconds = builder.scanIntervalSeconds;
         this.snapshotIntervalSeconds = builder.snapshotIntervalSeconds;
+        this.lifecycleEnabled = builder.lifecycleEnabled;
+        this.lifecycleFlushIntervalSeconds = builder.lifecycleFlushIntervalSeconds;
+        this.lifecycleBatchSize = builder.lifecycleBatchSize;
         this.debug = builder.debug;
     }
 
@@ -75,6 +81,9 @@ public final class PluginConfig {
         builder.httpTimeoutSeconds = clamp(fileConfig.getInt("retry.httpTimeoutSeconds", 10), 1, 120);
         builder.scanIntervalSeconds = clamp(fileConfig.getInt("retry.scanIntervalSeconds", 1), 1, 60);
         builder.snapshotIntervalSeconds = clamp(fileConfig.getInt("snapshotIntervalSeconds", 10), 0, 3600);
+        builder.lifecycleEnabled = fileConfig.getBoolean("lifecycle.enabled", true);
+        builder.lifecycleFlushIntervalSeconds = clamp(fileConfig.getInt("lifecycle.flushIntervalSeconds", 5), 1, 300);
+        builder.lifecycleBatchSize = clamp(fileConfig.getInt("lifecycle.batchSize", 20), 1, 20);
         builder.debug = fileConfig.getBoolean("debug", false);
         if (builder.retryMaxDelaySeconds < builder.retryInitialDelaySeconds) {
             builder.retryMaxDelaySeconds = builder.retryInitialDelaySeconds;
@@ -244,6 +253,23 @@ public final class PluginConfig {
     }
 
     /**
+     * 是否启用比赛生命周期事件上报（match.started / participant.* / match.finished / match.abnormal）。
+     */
+    public boolean isLifecycleEnabled() {
+        return lifecycleEnabled;
+    }
+
+    /** 生命周期事件 flush 周期（秒），入队时还会额外触发一次立即 flush。 */
+    public int getLifecycleFlushIntervalSeconds() {
+        return lifecycleFlushIntervalSeconds;
+    }
+
+    /** 生命周期事件单批上限（服务端限制 20）。 */
+    public int getLifecycleBatchSize() {
+        return lifecycleBatchSize;
+    }
+
+    /**
      * 只用于日志/状态展示的脱敏密钥，永不返回明文。
      */
     public String getMaskedSecret() {
@@ -271,6 +297,9 @@ public final class PluginConfig {
         private int httpTimeoutSeconds;
         private int scanIntervalSeconds;
         private int snapshotIntervalSeconds;
+        private boolean lifecycleEnabled;
+        private int lifecycleFlushIntervalSeconds;
+        private int lifecycleBatchSize;
         private boolean debug;
     }
 }

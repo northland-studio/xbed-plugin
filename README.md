@@ -24,7 +24,9 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 | 崩溃恢复 | 进行中比赛每 N 秒写 `queue/<matchId>.partial.json` 快照，重启后升级为异常比赛补报 |
 | HMAC 签名 | `METHOD\nPATH\nTIMESTAMP\nNONCE\nSHA256_HEX(body)`，头部 `X-XBed-*` |
 | 重试 | 异步线程，指数退避 1s→2s→4s…上限 300s；2xx 或 `duplicate:true` 才删除队列 |
-| 管理命令 | `/xbedsync status` / `retry` / `ping` |
+| 管理命令 | `/xbedsync status` / `retry` / `ping` / `events` |
+| 生命周期事件（v1.1.0） | `match.started` / `participant.joined` / `participant.left` / `match.finished` / `match.abnormal` → `POST /api/ingest/events`（批量 ≤20，5s flush） |
+| 事件幂等 | `eventId` 生成即落盘，重发复用同一 id；每场每类只发一次；同玩家同类型同秒去重 |
 | 安全 | 密钥不打印、日志脱敏、生产强制 HTTPS（http 仅 localhost） |
 
 字段级细节与「不支持/近似」清单见 **[docs/DATA-MAPPING.md](docs/DATA-MAPPING.md)**；
@@ -129,6 +131,8 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 - `plugins/XBedSync/queue/<matchId>.partial.json` 是「进行中比赛」的崩溃恢复快照；
   服务器异常崩溃/被强杀后，下次启动会把它升级为 `abnormal=true, endReason=server_crash` 的待上报数据自动补发。
 - **不要手工删除队列文件**，除非确认该场数据要丢弃（删除后无法恢复）。
+- 比赛**过程事件**（开赛/进出/结束/异常）单独存放在 `plugins/XBedSync/queue/events/<eventId>.json`，
+  发送成功即删除，永久失败移入 `queue/events/failed/`。用 `/xbedsync events` 查看，详见第 7.2 节。
 
 > 安全提醒：`config.yml` 含 `hmacSecret`，禁止提交到公开仓库或发到群里。
 
@@ -153,6 +157,9 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 | `retry.httpTimeoutSeconds` | `10` | 单次 HTTP 超时 |
 | `retry.scanIntervalSeconds` | `1` | 队列扫描间隔 |
 | `snapshotIntervalSeconds` | `10` | 进行中比赛快照间隔（崩溃恢复用），0 = 关闭 |
+| `lifecycle.enabled` | `true` | 是否上报比赛生命周期事件（`match.started` 等）；关闭不影响最终结果上报 |
+| `lifecycle.flushIntervalSeconds` | `5` | 事件队列 flush 周期（秒），仅对「过程事件」生效 |
+| `lifecycle.batchSize` | `20` | 单次上报最多携带的事件条数（服务端上限 20） |
 | `debug` | `false` | 输出事件明细与统计口径对比日志 |
 
 配置非法（`apiBaseUrl`/`serverKey`/`hmacSecret` 缺失或非 HTTPS 非本地地址）时，
@@ -167,6 +174,7 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 | `/xbedsync status` | 队列长度、崩溃快照数、退避中数量、进行中比赛、最近成功/失败原因、下次重试倒计时 |
 | `/xbedsync retry` | 清空退避计时，立即重发本地队列 |
 | `/xbedsync ping` | 调用 `GET /api/ingest/ping` 联调（带 HMAC 签名） |
+| `/xbedsync events` | 生命周期事件队列：待发送/退避中/永久失败条数、下次重试倒计时、最近成功失败原因、队列目录 |
 
 权限：`xbedsync.admin`（默认 OP）。
 
@@ -184,7 +192,9 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 | `players[]` | `PlayerKillEvent`、`PlayerBedBreakEvent`、`PlayerJoinArenaEvent` 等聚合，结束时用 `IArena` 单场计数器校准 |
 | `events[]` | 上述事件的时间线（比赛结束后停止记录） |
 
-完整映射表、队伍名/名次/异常判定规则见 **[docs/DATA-MAPPING.md](docs/DATA-MAPPING.md)**。
+完整映射表、队伍名/名次/异常判定规则见 **[docs/DATA-MAPPING.md](docs/DATA-MAPPING.md)**；
+生命周期事件（`match.started` 等 5 类）的触发点与去重规则见 DATA-MAPPING 第 9 节，契约见 **[docs/API.md](docs/API.md)** 第 9 节。
+
 
 ### 不支持 / 近似字段（摘要）
 
@@ -214,6 +224,41 @@ XBed 玄剑起床战争赛事平台的**服务器数据采集插件**。
 - 所有网络 IO 在异步线程执行，不阻塞服务器主线程。
 - `matchId` 固定，重复上报由网站侧幂等（`duplicate:true`）。
 - 长期失败不会丢数据；`/xbedsync status` 显示队列长度、最近失败原因、下次重试时间。
+
+### 7.1 最终结果（`/api/ingest/match`）
+
+上图即最终结果上报：一场比赛**一次**，`matchId` 为幂等键。
+
+### 7.2 生命周期事件（`/api/ingest/events`，v1.1.0 起）
+
+```
+比赛过程（异步，不阻塞主线程）
+  ├─ 开赛 playing → match.started（participants[] 开赛快照，每场一次）
+  ├─ 开赛后加入/重连 → participant.joined（{gameId,team}，同秒去重）
+  ├─ 开赛后离开 → participant.left（data.reason=quit，观战不计）
+  └─ 比赛结束 → match.finished（可带 abnormal=true）
+                └─ abnormal=true 时紧跟一条 match.abnormal
+  ↓
+  queue/events/<eventId>.json（先原子写盘再入内存队列）
+  ↓ 每 lifecycle.flushIntervalSeconds 秒 + 入队时立即触发，单批 ≤ 20
+POST /api/ingest/events（同一套 HMAC 头，PATH=/api/ingest/events）
+  ├─ 2xx + Content-Type:json + "ok":true → 删除这批文件（duplicates 也算送达）
+  ├─ 400/404/409/413/415/422 → 移入 queue/events/failed/，不再重试
+  └─ 其它（401/403/408/429/网络异常）→ 退避 5s→10s→30s→2min→5min
+启动时
+  └─ 扫描 queue/events/*.json → 按 eventId 恢复待发送（重发复用同一 eventId）
+```
+
+关键点：
+
+- **eventId 是幂等键**，生成即落盘，重启/重发永不更换；`match.started`、`match.finished`、
+  `match.abnormal` 的 id 在开赛时一次性预生成并固定。
+- **等待厅进出不上报**：仅当竞技场状态为 `playing` 才产生 `participant.*`。
+- **成功判定比 2xx 更严**：必须同时满足 `2xx` + `Content-Type` 含 `json` + body 匹配 `"ok"\s*:\s*true`，
+  防止 nginx 的 SPA 回退把请求吞成 `200` 的 HTML 页面导致事件静默丢失。
+- 关服前会同步 flush 一批；`lifecycle.enabled: false` 可整体关闭（结果上报不受影响）。
+- 契约与响应示例见 **[docs/API.md](docs/API.md)** 第 9 节。
+
 
 ---
 
@@ -380,11 +425,12 @@ xbed-plugin/
 ├─ libs/                            # 放真实 BedWars1058 jar（不入库）
 ├─ src/main/java/cn/xuanjian/xbedsync/
 │  ├─ XBedSync.java                 # 主类
-│  ├─ command/XBedSyncCommand.java  # /xbedsync status|retry|ping
+│  ├─ command/XBedSyncCommand.java  # /xbedsync status|retry|ping|events
 │  ├─ config/PluginConfig.java      # 配置加载与校验
 │  ├─ listener/BedWarsListener.java # BedWars1058 事件监听
-│  ├─ match/                        # Match / MatchPlayer / MatchEvent / MatchManager
+│  ├─ match/                        # Match / MatchPlayer / MatchEvent / MatchManager / MatchSession
 │  ├─ report/                       # Json / HmacSigner / PayloadBuilder / QueueManager / ReportSender
+│  │                                # + LifecycleEvent / LifecycleQueue / LifecycleReporter（过程事件）
 │  └─ util/TimeUtil.java
 ├─ src/main/resources/plugin.yml / config.yml
 ├─ src/bedwarsStub/java/            # 无真实 jar 时的最小 API 存根（仅编译）

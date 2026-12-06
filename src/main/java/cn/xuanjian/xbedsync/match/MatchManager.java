@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -31,6 +32,8 @@ import com.andrei1058.bedwars.api.language.Language;
 
 import cn.xuanjian.xbedsync.XBedSync;
 import cn.xuanjian.xbedsync.config.PluginConfig;
+import cn.xuanjian.xbedsync.report.LifecycleEvent;
+import cn.xuanjian.xbedsync.report.LifecycleReporter;
 import cn.xuanjian.xbedsync.report.PayloadBuilder;
 import cn.xuanjian.xbedsync.report.QueueManager;
 
@@ -57,15 +60,19 @@ public final class MatchManager {
     private final XBedSync plugin;
     private final PluginConfig config;
     private final QueueManager queue;
+    private final LifecycleReporter lifecycle;
 
     private final Map<String, Match> activeMatches = new HashMap<String, Match>();
     private final Map<UUID, IArena> arenaByMatch = new HashMap<UUID, IArena>();
     private final Map<UUID, BukkitTask> fallbackTasks = new HashMap<UUID, BukkitTask>();
+    /** 进行中比赛的生命周期事件会话（幂等/去重状态）。 */
+    private final Map<UUID, MatchSession> sessions = new HashMap<UUID, MatchSession>();
 
-    public MatchManager(XBedSync plugin, PluginConfig config, QueueManager queue) {
+    public MatchManager(XBedSync plugin, PluginConfig config, QueueManager queue, LifecycleReporter lifecycle) {
         this.plugin = plugin;
         this.config = config;
         this.queue = queue;
+        this.lifecycle = lifecycle;
     }
 
     // ------------------------------------------------------------------
@@ -120,6 +127,7 @@ public final class MatchManager {
         plugin.getLogger().info("[XBedSync] 开始采集比赛 matchId=" + match.getMatchId()
                 + " arena=" + arenaName + " mode=" + mode + " players=" + match.getPlayerCount());
         writePartialSnapshot(match);
+        openSession(match);
     }
 
     /**
@@ -309,6 +317,10 @@ public final class MatchManager {
         }
         match.addEvent(new MatchEvent(MatchEvent.TYPE_JOIN, Instant.now(), player.getName(),
                 null, stats.getTeam()));
+        // 只有开赛后（arena 状态 playing）的加入才上报，等待厅进出不上报，避免刷出无意义事件。
+        if (arena.getStatus() == GameState.playing) {
+            emitParticipant(match, LifecycleEvent.TYPE_PARTICIPANT_JOINED, player, stats.getTeam(), null);
+        }
     }
 
     public void onLeave(PlayerLeaveArenaEvent event) {
@@ -317,12 +329,21 @@ public final class MatchManager {
         if (match == null || !match.isRecording()) {
             return;
         }
+        // 观战离开不算参赛者离场（只影响事件上报，不影响 v1.0.x 的 events[] 记录）。
+        boolean spectator = event.isSpectator();
         Player player = event.getPlayer();
         if (player == null || !match.hasPlayer(player.getUniqueId())) {
             return;
         }
         match.addEvent(new MatchEvent(MatchEvent.TYPE_LEAVE, Instant.now(), player.getName(),
                 null, match.getPlayer(player.getUniqueId()).getTeam()));
+        if (spectator) {
+            debug("跳过观战者离开上报 arena=" + (arena == null ? "?" : arena.getArenaName())
+                    + " gameId=" + player.getName());
+            return;
+        }
+        emitParticipant(match, LifecycleEvent.TYPE_PARTICIPANT_LEFT, player,
+                match.getPlayer(player.getUniqueId()).getTeam(), LifecycleEvent.REASON_QUIT);
     }
 
     public void onRejoin(PlayerReJoinEvent event) {
@@ -344,6 +365,10 @@ public final class MatchManager {
         }
         match.addEvent(new MatchEvent(MatchEvent.TYPE_REJOIN, Instant.now(), player.getName(),
                 null, stats.getTeam()));
+        // 重连同样按「开赛后加入」上报。
+        if (arena != null && arena.getStatus() == GameState.playing) {
+            emitParticipant(match, LifecycleEvent.TYPE_PARTICIPANT_JOINED, player, stats.getTeam(), null);
+        }
     }
 
     public void onFirstSpawn(PlayerFirstSpawnEvent event) {
@@ -433,6 +458,122 @@ public final class MatchManager {
     // 内部实现
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    // 生命周期事件上报
+    // ------------------------------------------------------------------
+
+    /**
+     * 为刚开始的比赛建立事件会话，并立刻上报 match.started。
+     *
+     * <p>participants 取开赛瞬间的快照，之后 join/leave 不会改动它，
+     * 保证 match.started 被重发时内容一致。</p>
+     */
+    private void openSession(Match match) {
+        if (!config.isLifecycleEnabled() || lifecycle == null) {
+            return;
+        }
+        List<LifecycleEvent.Participant> participants = new ArrayList<LifecycleEvent.Participant>();
+        for (MatchPlayer player : match.getPlayers()) {
+            participants.add(new LifecycleEvent.Participant(
+                    player.getUuid() == null ? null : player.getUuid().toString(),
+                    player.getGameId(), player.getTeam()));
+        }
+        MatchSession session = new MatchSession(match.getMatchId(), match.getArenaName(),
+                match.getArenaDisplay(), match.getMode(), participants);
+        sessions.put(match.getMatchId(), session);
+        emitMatchStarted(match, session);
+    }
+
+    /**
+     * 上报 match.started：每场比赛只发一次。
+     *
+     * <p>双重判断：会话标记 {@code startedSent} + 本地事件文件是否已存在
+     * （文件存在说明上一次已经落盘，只是还没送达，重试由队列负责，这里不再生成新事件）。</p>
+     */
+    private void emitMatchStarted(Match match, MatchSession session) {
+        if (!config.isLifecycleEnabled() || lifecycle == null || session.isStartedSent()) {
+            return;
+        }
+        if (lifecycle.hasEvent(session.getStartedEventId())) {
+            session.setStartedSent(true);
+            debug("match.started 已存在本地事件文件，跳过重复生成 matchId=" + session.getMatchIdString());
+            return;
+        }
+        LifecycleEvent event = LifecycleEvent.matchStarted(session.getStartedEventId(), session.getMatchIdString(),
+                match.getStartedAt(), session.getArenaName(), session.getArenaDisplay(), session.getMode(),
+                session.getParticipants());
+        if (lifecycle.enqueue(event)) {
+            session.setStartedSent(true);
+            debug("match.started 已入队 matchId=" + session.getMatchIdString()
+                    + " participants=" + session.getParticipants().size());
+        }
+    }
+
+    /**
+     * 上报 participant.joined / participant.left。
+     *
+     * <p>去重：同一玩家 + 同一事件类型 + 同一秒只发一次，挡住 BedWars1058 在若干路径上
+     * 对同一动作重复触发事件造成的抖动。</p>
+     */
+    private void emitParticipant(Match match, String type, Player player, String team, String reason) {
+        if (!config.isLifecycleEnabled() || lifecycle == null || player == null) {
+            return;
+        }
+        MatchSession session = sessions.get(match.getMatchId());
+        if (session == null) {
+            return;
+        }
+        String gameId = player.getName();
+        if (gameId == null) {
+            return;
+        }
+        long second = System.currentTimeMillis() / 1000L;
+        if (!session.allowEmit(gameId + '|' + type, second)) {
+            debug("跳过重复事件 type=" + type + " gameId=" + gameId);
+            return;
+        }
+        LifecycleEvent event = LifecycleEvent.participantEvent(type, UUID.randomUUID().toString(),
+                session.getMatchIdString(), Instant.now(), session.getArenaName(), session.getArenaDisplay(),
+                session.getMode(), gameId, team, reason);
+        lifecycle.enqueue(event);
+    }
+
+    /**
+     * 上报 match.finished（每场必发一次），比赛异常时再补一条 match.abnormal。
+     *
+     * <p>顺序约定：finished 在前、abnormal 在后，服务端可以「先关闭比赛、再打异常标记」，
+     * 最终落库状态是 abnormal。</p>
+     */
+    private void emitMatchFinished(Match match) {
+        MatchSession session = sessions.remove(match.getMatchId());
+        if (session == null || !config.isLifecycleEnabled() || lifecycle == null) {
+            return;
+        }
+        if (!session.isFinishedSent()) {
+            LifecycleEvent finished = LifecycleEvent.matchFinished(session.getFinishedEventId(),
+                    session.getMatchIdString(), match.getEndedAt() == null ? Instant.now() : match.getEndedAt(),
+                    session.getArenaName(), session.getArenaDisplay(), session.getMode(),
+                    match.getEndReason(), match.getWinnerTeam(), match.getEndedAt(), match.isDraw(),
+                    match.isAbnormal(), match.getAbnormalReason());
+            if (lifecycle.enqueue(finished)) {
+                session.setFinishedSent(true);
+                debug("match.finished 已入队 matchId=" + session.getMatchIdString()
+                        + " endReason=" + match.getEndReason() + " abnormal=" + match.isAbnormal());
+            }
+        }
+        if (match.isAbnormal() && !session.isAbnormalSent()) {
+            LifecycleEvent abnormal = LifecycleEvent.matchAbnormal(session.getAbnormalEventId(),
+                    session.getMatchIdString(), match.getEndedAt() == null ? Instant.now() : match.getEndedAt(),
+                    session.getArenaName(), session.getArenaDisplay(), session.getMode(),
+                    match.getEndReason(), match.getAbnormalReason());
+            if (lifecycle.enqueue(abnormal)) {
+                session.setAbnormalSent(true);
+                debug("match.abnormal 已入队 matchId=" + session.getMatchIdString()
+                        + " abnormalReason=" + match.getAbnormalReason());
+            }
+        }
+    }
+
     private void scheduleFallbackFinalize(final Match match, final IArena arena, long delayTicks,
                                           final String endReason, final String abnormalReason) {
         cancelFallback(match.getMatchId());
@@ -505,6 +646,8 @@ public final class MatchManager {
         if (match.getEndedAt() == null) {
             match.setEndedAt(Instant.now());
         }
+        // 生命周期事件：先发 match.finished（关闭比赛），异常时再补一条 match.abnormal 标记。
+        emitMatchFinished(match);
         activeMatches.remove(match.getArenaName());
         arenaByMatch.remove(match.getMatchId());
         cancelFallback(match.getMatchId());

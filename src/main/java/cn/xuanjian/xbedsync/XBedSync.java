@@ -10,14 +10,16 @@ import cn.xuanjian.xbedsync.command.XBedSyncCommand;
 import cn.xuanjian.xbedsync.config.PluginConfig;
 import cn.xuanjian.xbedsync.listener.BedWarsListener;
 import cn.xuanjian.xbedsync.match.MatchManager;
+import cn.xuanjian.xbedsync.report.LifecycleQueue;
+import cn.xuanjian.xbedsync.report.LifecycleReporter;
 import cn.xuanjian.xbedsync.report.QueueManager;
 import cn.xuanjian.xbedsync.report.ReportSender;
 
 /**
  * XBedSync 插件主类。
  *
- * <p>职责：读取配置 → 恢复本地队列（含崩溃快照）→ 注册 BedWars1058 监听 →
- * 启动异步上报任务与定时快照任务。</p>
+ * <p>职责：读取配置 → 恢复本地队列（含崩溃快照与未送达的生命周期事件）→ 注册 BedWars1058 监听 →
+ * 启动异步上报任务、生命周期事件 flush 任务与定时快照任务。</p>
  *
  * <p>安全约束：</p>
  * <ul>
@@ -30,6 +32,8 @@ public final class XBedSync extends JavaPlugin {
 
     private PluginConfig pluginConfig;
     private QueueManager queue;
+    private LifecycleQueue lifecycleQueue;
+    private LifecycleReporter lifecycleReporter;
     private ReportSender sender;
     private MatchManager matchManager;
     private BukkitTask snapshotTask;
@@ -70,7 +74,21 @@ public final class XBedSync extends JavaPlugin {
         }
 
         sender = new ReportSender(this, pluginConfig, queue);
-        matchManager = new MatchManager(this, pluginConfig, queue);
+
+        try {
+            lifecycleQueue = new LifecycleQueue(queue.getDir());
+        } catch (RuntimeException e) {
+            getLogger().severe("[XBedSync] 无法初始化生命周期事件队列目录: " + e.getMessage());
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+        lifecycleReporter = new LifecycleReporter(this, pluginConfig, lifecycleQueue, sender);
+        int recoveredEvents = lifecycleQueue.recover();
+        if (recoveredEvents > 0) {
+            getLogger().info("[XBedSync] 恢复未送达的生命周期事件 " + recoveredEvents + " 条，稍后自动补发。");
+        }
+
+        matchManager = new MatchManager(this, pluginConfig, queue, lifecycleReporter);
 
         getServer().getPluginManager().registerEvents(new BedWarsListener(matchManager), this);
 
@@ -85,11 +103,16 @@ public final class XBedSync extends JavaPlugin {
 
         startSnapshotTask();
         sender.start();
+        if (lifecycleReporter != null) {
+            lifecycleReporter.start();
+        }
 
         getLogger().info("[XBedSync] 已启用。serverKey=" + pluginConfig.getServerKey()
                 + " season=" + pluginConfig.getSeason()
                 + " queue=" + queue.getDir().getAbsolutePath()
                 + " pending=" + queue.pendingCount()
+                + " eventsPending=" + (lifecycleQueue == null ? 0 : lifecycleQueue.pendingCount())
+                + " lifecycle=" + (pluginConfig.isLifecycleEnabled() ? "on" : "off")
                 + " modeAllowlist=" + (pluginConfig.isModeAllowed(null) ? "ALL" : "配置限制")
                 + " debug=" + pluginConfig.isDebug());
     }
@@ -100,15 +123,22 @@ public final class XBedSync extends JavaPlugin {
             snapshotTask.cancel();
             snapshotTask = null;
         }
+        // 先收尾比赛：仍在进行的比赛会按 server_shutdown 转异常结束，并顺带补齐 match.finished/abnormal 事件
+        if (matchManager != null) {
+            matchManager.shutdown();
+        }
         if (sender != null) {
             sender.stop();
         }
-        if (matchManager != null) {
-            // 关服时仍在进行的比赛按 server_shutdown 异常保存，同步写文件
-            matchManager.shutdown();
+        if (lifecycleReporter != null) {
+            // 关服前同步补发一批事件；发不完的留在磁盘，下次启动恢复
+            lifecycleReporter.flushBlocking();
+            lifecycleReporter.stop();
         }
         int pending = queue == null ? 0 : queue.pendingCount();
-        getLogger().info("[XBedSync] 已停用。本地待上报队列剩余 " + pending + " 场，下次启动会自动补发。");
+        int eventsPending = lifecycleQueue == null ? 0 : lifecycleQueue.pendingCount();
+        getLogger().info("[XBedSync] 已停用。本地待上报队列剩余 " + pending + " 场 / "
+                + eventsPending + " 条事件，下次启动会自动补发。");
     }
 
     private void startSnapshotTask() {
@@ -151,5 +181,13 @@ public final class XBedSync extends JavaPlugin {
 
     public MatchManager getMatchManager() {
         return matchManager;
+    }
+
+    public LifecycleQueue getLifecycleQueue() {
+        return lifecycleQueue;
+    }
+
+    public LifecycleReporter getLifecycleReporter() {
+        return lifecycleReporter;
     }
 }

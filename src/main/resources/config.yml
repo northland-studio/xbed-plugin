@@ -62,5 +62,16 @@ retry:
 # 设为 0 关闭（不建议）。
 snapshotIntervalSeconds: 10
 
+# 比赛生命周期事件上报（POST /api/ingest/events）。
+# 上报 match.started / participant.joined / participant.left / match.finished / match.abnormal。
+# 与最终比赛结果上报（/api/ingest/match）相互独立：本开关关闭不影响结果上报。
+lifecycle:
+  # 是否启用。关闭后不产生任何事件文件，也不会发起 /api/ingest/events 请求。
+  enabled: true
+  # 定时 flush 周期（秒）。事件入队时还会额外触发一次立即 flush，这里是最坏情况下的延迟上限。
+  flushIntervalSeconds: 5
+  # 单批事件上限，服务端限制为 20，超过会被截断到 20。
+  batchSize: 20
+
 # 调试日志：输出事件明细与统计口径对比，正式服建议 false。
 debug: false

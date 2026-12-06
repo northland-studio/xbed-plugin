@@ -281,3 +281,121 @@ javap -classpath $jar -p -c com.andrei1058.bedwars.arena.Arena > arena.txt
   `callEvent(GameEndEvent)`（约偏移 1290）之前；
 - `public int getPlayerKills(Player, boolean);` —— `iload_2` 为真时读 `playerFinalKills`，
   否则读 `playerKills`；`getPlayerDeaths` 同理。
+
+## 9. 生命周期事件上报（v1.1.0 新增）
+
+v1.0.x 只在比赛**结束**时上报一条结果。v1.1.0 增加「比赛过程事件」通道，
+让网站在比赛进行中就能展示进行中的对局，并在异常结束（重启、关服、崩服）时留下痕迹。
+
+### 9.1 五类事件与触发点
+
+全部触发点都在 `MatchManager` 内部（`BedWarsListener` 已经把 12 个 BedWars1058 事件转发进来，
+事件聚合在 `MatchManager` 单点完成，不需要在监听器里重复挂钩子）。
+
+| type | 触发点（代码位置） | 关键字段 | 说明 |
+|---|---|---|---|
+| `match.started` | `MatchManager.startMatch(...)` 末尾 `openSession(match)` → `emitMatchStarted(...)` | `participants[]`、`arena`、`arenaDisplay`、`mode`、`occurredAt` | 复用现有开赛判定（`GameStateChangeEvent` → `playing`）。**23.1.1 没有 `GameStartEvent`**，见 2.2 |
+| `participant.joined` | `MatchManager.onJoin(...)` / `onRejoin(...)` | `participant{gameId,team}` | 仅当 `arena.getStatus() == playing` 时上报 |
+| `participant.left` | `MatchManager.onLeave(...)` | `participant{gameId,team}`、`data.reason` | 排除观战（`event.isSpectator()`）与「最终死亡转旁观」 |
+| `match.finished` | `MatchManager.finalizeMatch(match, ...)` 内 `emitMatchFinished(match)` | `data.endReason`、`data.winnerTeam`、`data.endedAt`、`data.isDraw`、`abnormal` | 复用现有结束路径：`GameEndEvent`（40 tick 兜底）、arena restart/disable、关服、崩服 |
+| `match.abnormal` | 同上，紧跟在 `match.finished` 之后 | `abnormalReason`、`data.endReason` | 仅在 `match.isAbnormal()` 为真时额外发一条 |
+
+**等待厅进出不上报**：`onJoin`/`onLeave` 里原有 `!match.isRecording()` 判断已经过滤掉非比赛阶段，
+再叠加 `arena.getStatus() == playing` 的显式判断，避免等待厅反复进出产生噪声事件。
+
+### 9.2 `match.started` 的 participants 快照
+
+开赛瞬间用 `match.getPlayers()` 做一次快照，写入 `MatchSession.participants`：
+
+```java
+for (MatchPlayer player : match.getPlayers()) {
+    participants.add(new LifecycleEvent.Participant(
+            player.getUuid().toString(), player.getGameId(), player.getTeam()));
+}
+```
+
+这份快照只用于 `match.started`，之后的增减由 `participant.joined/left` 表达，
+两者相加才是「当前在局玩家」。
+
+### 9.3 幂等与去重（三层）
+
+1. **eventId 先落盘再入队**：`LifecycleEvent` 的 `eventId` 在事件对象创建时生成，
+   `LifecycleQueue.enqueue` 先原子写 `queue/events/<eventId>.json` 再把 id 放进内存队列。
+   进程崩溃后重启只从目录里恢复 id，**不会重新生成 eventId**。
+2. **每场每类只发一次**：`MatchSession` 预生成 `startedEventId` / `finishedEventId` / `abnormalEventId`
+   并在构造时固定；配合 `startedSent`/`finishedSent`/`abnormalSent` 布尔标记 +
+   `LifecycleQueue.hasEvent(eventId)` 文件存在性双重判断，重复触发直接跳过。
+3. **短窗口去重**：`participant.joined/left` 用 `MatchSession.allowEmit(key, second)` 去重，
+   key = `gameId + "|" + type`，second = `System.currentTimeMillis() / 1000`；
+   同一玩家同一类型的同一秒内只发一条，挡住 BedWars1058 重复抛事件的情况。
+
+### 9.4 `match.finished` 与 `match.abnormal` 的先后顺序（服务端需对齐）
+
+异常结束时**两条事件都会发，且 `match.finished` 在前**：
+
+```
+match.finished  (abnormal=true, abnormalReason=xxx)   ← 关闭比赛，落最终统计
+match.abnormal  (abnormalReason=xxx)                  ← 只做异常标记
+```
+
+理由：服务端以 `match.finished` 作为「比赛关闭、结果可结算」的信号；
+`match.abnormal` 只更新异常标记。最后落库的终态是 abnormal，
+这样即便 `match.abnormal` 丢包（4xx/网络），比赛仍然能被正常关闭、只是少了异常标记，
+不会出现「比赛永远进行中」的悬挂状态。
+
+`match.abnormal` 的可重试性与其他事件完全一致，服务端按 `eventId` 幂等处理即可。
+
+### 9.5 本地队列目录结构
+
+```
+plugins/XBedSync/queue/
+├── <matchId>.json               # 最终结果（v1.0.x 起，未改动）
+├── <matchId>.partial.json       # 进行中快照（未改动）
+└── events/                      # v1.1.0 新增：生命周期事件
+    ├── <eventId>.json           # 待发送 / 退避中
+    ├── <eventId>.json.tmp       # 原子写中间态，启动时不入队
+    └── failed/
+        └── <eventId>.json       # 永久失败（4xx），不再重试，保留现场供排查
+```
+
+事件文件内容就是该事件的**最终 JSON 字节**（不重新序列化），因此重试时 body 与签名完全稳定。
+批量发送时直接把多份文件原文拼进 `{"schemaVersion":1,"events":[...]}`，不做解析/重组。
+
+### 9.6 发送与重试语义
+
+| 项 | 规则 |
+|---|---|
+| 端点 | `POST {apiBaseUrl}/ingest/events`（`apiBaseUrl` 已含 `/api`） |
+| 批量 | 单批最多 `lifecycle.batchSize`（默认 20），`LifecycleQueue.readyIds(limit)` 按入队顺序取 |
+| 调度 | 异步 `runTaskTimerAsynchronously`，每 `lifecycle.flushIntervalSeconds`（默认 5s）一次；入队时额外立即触发一次 flush |
+| 并发控制 | `LifecycleReporter` 用 `AtomicBoolean flushing` 保证同一时刻只有一批在飞 |
+| 成功判定 | HTTP 2xx **且** `Content-Type` 含 `json` **且** body 匹配 `"ok"\s*:\s*true` → 删除文件 |
+| `duplicates` | 200 响应里 `duplicates` 列出的 `eventId` 同样算已送达（整批一起删文件） |
+| 永久失败 | `400/404/409/413/415/422` → 移入 `events/failed/`，不再重试，`SEVERE` 日志 |
+| 可重试 | 其它状态码（含 `401/403/408/429`）与网络异常 → 指数退避 |
+| 退避 | `5s → 10s → 30s → 2min → 5min`（上限 5min，`LifecycleQueue.BACKOFF_SECONDS`） |
+| 关服 | `onDisable` 里 `matchManager.shutdown()` 之后同步 `flushBlocking()` 一次，尽量不把事件留到下次启动 |
+
+`401/403` 不按永久失败处理的原因：多为密钥不匹配或时钟偏移，属可修现场；
+管理员修好后 `/xbedsync retry` 即可补发，不必重新采集数据。
+
+### 9.7 字段来源速查
+
+| 事件字段 | 来源 |
+|---|---|
+| `eventId` | 生成时 `UUID.randomUUID().toString()`，落盘后固定 |
+| `type` | `LifecycleEvent.TYPE_*` 常量 |
+| `matchId` | `Match.getMatchId()`，与最终结果上报完全同一个值 |
+| `occurredAt` | `TimeUtil.iso(Instant.now())`（UTC、毫秒） |
+| `arena` / `arenaDisplay` / `mode` | `Match.getArenaName()` / `getArenaDisplay()` / `getMode()`（口径同 3.1） |
+| `participants[]` | `Match.getPlayers()` 开赛快照（见 9.2） |
+| `participant` | `MatchPlayer.getGameId()` + `getTeam()` |
+| `data.reason` | `LifecycleEvent.REASON_QUIT`（当前只有玩家主动退出 `quit`） |
+| `data.endReason` / `winnerTeam` / `endedAt` / `isDraw` | `Match.getEndReason()` / `getWinnerTeam()` / `getEndedAt()` / `isDraw()`，取值见 3.1 与 API.md 3.2 |
+| `abnormal` / `abnormalReason` | `Match.isAbnormal()` / `getAbnormalReason()`，规则见第 5 节 |
+
+### 9.8 开关与命令
+
+- 配置 `lifecycle.enabled: false` 可整体关闭事件上报（结果上报不受影响）。
+- `/xbedsync events` 查看：待发送、退避中、永久失败条数，下次重试倒计时，最近成功/失败的 `eventId`，队列目录。
+- `/xbedsync retry` 同时重置事件队列的退避并立即 flush。
