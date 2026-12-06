@@ -99,6 +99,14 @@ public final class LifecycleReporter {
         return true;
     }
 
+    /** 该事件是否已经在队列/失败归档里（用于重启后避免重复上报）。 */
+    public boolean hasEvent(String eventId) {
+        if (!config.isLifecycleEnabled() || eventId == null) {
+            return false;
+        }
+        return queue.hasEvent(eventId);
+    }
+
     /** 触发一次异步 flush；已有 flush 在跑时直接返回（不排队、不堆积任务）。 */
     public void flushAsync() {
         if (!config.isLifecycleEnabled()) {
